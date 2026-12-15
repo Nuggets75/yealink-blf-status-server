@@ -696,4 +696,136 @@ class BLFTests(unittest.TestCase):
         self.assertNotIn('linekey.1.value = 9001',xml)
         self.assertIn('account.2.enable = 1',xml)
 
+    def test_t7x_alias_single_key_956_preserves_internal_9006(self):
+        self.login()
+        for idx in range(2,7):
+            code,_,_ = self.form('/admin/tenants/1/status', {
+                'slug':f'person{idx}', 'display_label':f'Person {idx}',
+                'blf_key':str(idx), 'callflow':str(950+idx)})
+            self.assertEqual(code,303)
+        with blf.conn() as db:
+            items=db.execute('SELECT * FROM status_items WHERE tenant_id=1 ORDER BY extension').fetchall()
+            self.assertEqual(items[5]['extension'],9006)
+            p=db.execute('SELECT * FROM phones WHERE tenant_id=1').fetchone()
+            tenant=db.execute('SELECT * FROM tenants WHERE id=1').fetchone()
+        xml=blf.build_template(p,tenant,'sip.example.org',5062, family='t7x',dial_mode='callflow_alias')
+        ET.fromstring(xml)
+        self.assertEqual(xml.count('linekey.6.value = 956'),4)
+        self.assertEqual(xml.count('linekey.6.line = 2'),4)
+        self.assertNotIn('linekey.6.value = 9006',xml)
+        self.assertIn('features.default_account = 1',xml)
+        self.assertIn('features.linekey_call_with_default_account = 0',xml)
+        self.assertIn('linekey.7.value = %%type%%',xml)
+        self.assertIn('{IF blf7}',xml)
+        generated=blf.EXT_PATH.read_text('utf-8')
+        # Changes to status layout force regeneration of the per-tenant hints.
+        self.assertIn('exten => 956,hint,Custom:blf_t1_person6',generated)
+        self.assertIn('exten => 9006,hint,Custom:blf_t1_person6',generated)
+        self.assertIn('exten => 956,1,Hangup()',generated)
+        self.assertNotIn('Dial(',generated)
+        # Existing T4 and T7 standard exports retain the original hints.
+        plain=blf.build_template(p,tenant,'sip.example.org',5062,family='t7x')
+        t4=blf.build_template(p,tenant,'sip.example.org',5062,family='t4x')
+        self.assertEqual(plain.count('linekey.6.value = 9006'),4)
+        self.assertNotIn('linekey.6.value = 956',t4)
+
+    def test_t7x_alias_export_download_is_separate_and_requires_admin(self):
+        self.login()
+        code,_,h=self.form('/admin/tenants/1/phone',{'label':'Test T73W'})
+        self.assertEqual(code,303)
+        pid=int(re.search(r'/admin/phones/(\d+)/settings',h['Location']).group(1))
+        with blf.conn() as db:
+            sid=db.execute('SELECT id FROM status_items WHERE tenant_id=1').fetchone()['id']
+        self.assertEqual(self.form('/admin/tenants/1/layout',{
+            'status_id':str(sid),'display_label':'Spontan', 'blf_key':'1','callflow':'951'})[0],303)
+        code, page, _=self.call('GET',f'/admin/phones/{pid}/settings')
+        self.assertEqual(code,200)
+        self.assertIn('dial_mode=callflow_alias',page)
+        self.assertIn('T7 bisherige 900x',page)
+        code, xml, headers=self.call('GET',f'/admin/phones/{pid}/template?family=t7x&dial_mode=callflow_alias')
+        self.assertEqual(code,200)
+        self.assertIn('alias-test.xml',headers['Content-Disposition'])
+        self.assertEqual(xml.count('linekey.1.value = 951'),4)
+        status, post_xml, post_headers = self.form(f'/admin/phones/{pid}/template',
+                                                 {'blf_label':'Status','family':'t7x'})
+        self.assertEqual(status,200)
+        self.assertIn('alias-test.xml',post_headers['Content-Disposition'])
+        self.assertEqual(post_xml.count('linekey.1.value = 951'),4)
+        self.assertEqual(xml.count('linekey.1.line = 2'),4)
+        self.assertEqual(self.call('GET',f'/admin/phones/{pid}/template?family=t4x&dial_mode=callflow_alias')[0],400)
+        self.assertEqual(self.call('GET',f'/admin/phones/{pid}/template?family=t7x&dial_mode=bad')[0],400)
+        self.cookie=None
+        self.assertEqual(self.call('GET',f'/admin/phones/{pid}/template?family=t7x&dial_mode=callflow_alias')[0],303)
+
+    def test_t7x_alias_rejects_duplicate_and_reserved_callflows(self):
+        self.login()
+        with blf.conn() as db:
+            sid=db.execute('SELECT id FROM status_items WHERE tenant_id=1').fetchone()['id']
+            p=db.execute('SELECT * FROM phones WHERE tenant_id=1').fetchone()
+            tenant=db.execute('SELECT * FROM tenants WHERE id=1').fetchone()
+        self.assertEqual(self.form('/admin/tenants/1/layout',{
+            'status_id':str(sid),'display_label':'Spontan','blf_key':'1','callflow':'951'})[0],303)
+        self.assertEqual(self.form('/admin/tenants/1/status', {
+            'slug':'second','blf_key':'2','display_label':'Second','callflow':'951'})[0],303)
+        with blf.conn() as db:
+            items=db.execute('SELECT * FROM status_items WHERE tenant_id=1').fetchall()
+        self.assertNotIn('exten => 951,hint',blf.EXT_PATH.read_text('utf-8'))
+        with self.assertRaisesRegex(ValueError,'keine eindeutige'):
+            blf.build_template(p,tenant,'sip.example.org',5062, statuses=items,
+                               family='t7x',dial_mode='callflow_alias')
+        with blf.conn() as db:
+            db.execute("UPDATE status_items SET callflow='9001' WHERE slug='second' AND tenant_id=1")
+            db.commit()
+            items=db.execute('SELECT * FROM status_items WHERE tenant_id=1').fetchall()
+        with self.assertRaisesRegex(ValueError,'kollidiert'):
+            blf.build_template(p,tenant,'sip.example.org',5062,statuses=items,
+                               family='t7x',dial_mode='callflow_alias')
+
+    def test_t7x_alias_same_callflow_allowed_in_different_tenants(self):
+        self.login()
+        with blf.conn() as db:
+            db.execute("UPDATE status_items SET callflow='956' WHERE tenant_id=1")
+            db.execute("INSERT INTO tenants(slug,name,created_at) VALUES('zweiter','Zweiter',123)")
+            tid=db.execute("SELECT id FROM tenants WHERE slug='zweiter'").fetchone()[0]
+            db.execute('INSERT INTO status_items(tenant_id,slug,extension,value,changed_at,callflow) VALUES(?,?,?,?,?,?)',
+                       (tid,'spontanschaltung',9001,0,123,'956'))
+            db.commit()
+        blf.generate_configs()
+        txt=blf.EXT_PATH.read_text('utf-8')
+        self.assertIn('exten => 956,hint,Custom:blf_t1_spontanschaltung',txt)
+        self.assertIn(f'exten => 956,hint,Custom:blf_t{tid}_spontanschaltung',txt)
+
+    def test_t7x_alias_seven_distinct_3cx_targets_and_group_status(self):
+        """All seven physical keys use their own numbers and share group mechanics."""
+        self.login()
+        with blf.conn() as db:
+            sid=db.execute('SELECT id FROM status_items WHERE tenant_id=1').fetchone()['id']
+        self.assertEqual(self.form('/admin/tenants/1/layout',{
+            'status_id':str(sid),'display_label':'Person 1',
+            'blf_key':'1','callflow':'951'})[0],303)
+        for number in range(2,8):
+            self.assertEqual(self.form('/admin/tenants/1/status',{
+                'slug':f'person{number}', 'display_label':f'Person {number}',
+                'blf_key':str(number),'callflow':str(950+number)})[0],303)
+        with blf.conn() as db:
+            statuses=db.execute('SELECT * FROM status_items WHERE tenant_id=1 ORDER BY extension').fetchall()
+            p=db.execute('SELECT * FROM phones WHERE tenant_id=1').fetchone()
+            t=db.execute('SELECT * FROM tenants WHERE id=1').fetchone()
+            self.assertEqual(len(statuses),7)
+        xml=blf.build_template(p,t,'sip.example.org',5062, family='t7x',dial_mode='callflow_alias')
+        ET.fromstring(xml)
+        hints=blf.EXT_PATH.read_text('utf-8')
+        for number in range(1,8):
+            self.assertEqual(xml.count(f'linekey.{number}.value = {950+number}'),4)
+            self.assertEqual(xml.count(f'linekey.{number}.line = 2'),4)
+            name='spontanschaltung' if number==1 else f'person{number}'
+            self.assertIn(f'exten => {950+number},hint,Custom:blf_t1_{name}',hints)
+            self.assertIn(f'exten => {9000+number},hint,Custom:blf_t1_{name}',hints)
+        self.assertIn('linekey.8.value = %%type%%',xml)
+        self.assertEqual(self.api(os.environ['API_TOKEN'],1,'/v1/status/person6')[0],200)
+        with blf.conn() as db:
+            row=db.execute('SELECT value FROM status_items WHERE tenant_id=1 AND extension=9006').fetchone()
+            self.assertEqual(row['value'],1)
+
+
 if __name__=='__main__': unittest.main()

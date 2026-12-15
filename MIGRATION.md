@@ -90,3 +90,52 @@ individuelle Wahlaktion je BLF-Taste ausgegeben. Kein Live-T73W-Test erfolgt.
 T4-/T5- und T7-XML-Downloads bleiben erhalten. Nur Statusanzeigen, die du
 explizit zu einer Gruppe zusammenfügst, erhalten die Exklusivfunktion.
 Einzelne `{"value":0}`-Aufrufe verhalten sich weiterhin wie bisher.
+
+
+## Upgrade v1.7 -> v1.7.1: T7 BLF-Alias als Ein-Tasten-Test
+
+Die bisherige T7-Vorlage abonnierte unter `linekey.N.value` immer die
+interne Asterisk-Nummer, zum Beispiel `9006`. Beim Tastendruck wurde
+folglich ebenfalls `9006` gewählt, obwohl als 3CX-Callflow `956`
+eingetragen war. Die neue **zusätzliche** T7-Testvorlage ermöglicht
+folgendes Mapping:
+
+| Status | Interne BLF-Ressource | T73W Taste | Asterisk-BLF-Alias / Wahlziel |
+| --- | --- | --- | --- |
+| rudif | 9006 | 6 | 956 |
+| anp | 9002 | 2 | 952 |
+
+Asterisk erzeugt dafür in jedem kundeneigenen SIP-Kontext einen zusätzlichen
+`hint` für die Callflownummer, der auf **denselben** `Custom:`-Gerätestatus
+zeigt. Beispiel: `exten => 956,hint,Custom:blf_t1_rudif`. Es entsteht kein
+zweiter Statuswert. Die bisherigen internen BLF-Nummern, CFD-Endpunkte und
+3CX-Account-1-Einstellungen bleiben unverändert. Kein Asterisk-Call zu 3CX.
+
+1. Das Docker-Volume `asterisk-state` sichern und unbedingt beibehalten.
+2. GitHub-Dateien auf v1.7.1 setzen, in Dockhand **Image neu bauen** und Stack
+   redeployen. Keine neuen Compose- oder Environment-Variablen nötig.
+3. Für jede Status-BLF im Portal eine **eindeutige rein numerische**
+   Callflownummer vergeben. Innerhalb eines Kunden darf dieselbe Nummer nicht
+   für unterschiedliche Statusanzeigen vergeben oder mit einer internen
+   BLF-Nummer verwechselt werden; in diesem Fall wird der Testexport mit
+   einer Fehlermeldung abgebrochen, statt falsche LEDs zu erzeugen.
+4. Telefon öffnen und **„T7 Ein-Tasten-Test (Callflownummer je BLF)“**
+   herunterladen. Die vorherige T7-Variante ist daneben als Rückfall-XML
+   weiterhin verfügbar.
+5. In 3CX das Testtemplate aktualisieren und zunächst nur **ein T73W** neu
+   provisionieren. Die MAC-Konfiguration unter „View Configuration“ prüfen.
+6. Beim Test prüfen: Taste 6 `linekey.6.value = 956`, `linekey.6.line = 2`;
+   LEDs reagieren auf `POST /v1/status/rudif`. Taste 6 sollte `956` als Ziel
+   verwenden. Im Asterisk-SIP-Logger prüfen, ob der anschließende INVITE an
+   Account 2 (Asterisk) statt an Account 1 (3CX) geht.
+
+**Unverändert offenes Hardwarethema:** Die BLF-Taste ist wegen SIP SUBSCRIBE
+weiterhin auf Account 2 zugeordnet. Mit einem BLF-Alias wird die **Zielnummer**
+korrekt, aber nicht bewiesenermaßen der SIP-**Wählaccount**. Sollte der T73W
+INVITE für `956` an Asterisk schicken, kann der Server unter der bestehenden
+Einbahnstraßen-Architektur nicht selbst den 3CX-Callflow ausführen. In diesem
+Fall die bisherige T7-XML zurückspielen; keine produktive Umschaltung annehmen.
+Der Test ist kein Nachweis einer funktionierenden einheitlichen T7-Lösung.
+
+**Achtung:** Diese T7-Alternative ist unabhängig von der funktionierenden
+T4-/T5-Vorlage und verändert deren XML-Erzeugung nicht.

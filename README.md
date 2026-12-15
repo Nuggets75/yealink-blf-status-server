@@ -1,3 +1,20 @@
+
+## v1.7.1 – T7 Ein-Tasten-Test mit BLF-Alias
+
+Beim T73W kann in der Telefon-Ansicht nun **T7 Ein-Tasten-Test
+(Callflownummer je BLF)** heruntergeladen werden. Damit wird je Status-
+Taste der BLF-Hint unter der im Portal festgelegten Callflownummer
+abonnierbar gemacht: `9006` bleibt die interne Kennung fuer die CFD-API,
+`956` wird Alias auf denselben Zustand und `linekey.6.value` im T73W-XML.
+Unbenutzte Tasten bleiben bei 3CX; T4-/T5-XML unveraendert.
+
+Der Modus ist **nicht produktiv verifiziert**: Die Yealink-BLF ist weiterhin
+auf Account 2 registriert. Auch wenn die Tastennummer jetzt `956` lautet,
+kann der Telefon-INVITE noch an Asterisk statt 3CX gehen und fehlschlagen.
+Der Statusserver baut keine SIP-Verbindung zu 3CX auf. Vor Produktivbetrieb
+SIP-INVITE-Pfad pruefen; eine Rueckfall-T7-XML steht im Portal bereit.
+Siehe MIGRATION.md fuer eine konkrete Testanleitung.
+
 ## Neu in v1.7: Exklusive Statusgruppen – sieben Notdienste mit einem CFD-Aufruf
 
 **Problem:** Bei einer Notdienstschaltung ist immer nur genau einer von sieben
