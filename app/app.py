@@ -600,19 +600,17 @@ def apply_t7_linekeys(template, assignments):
     return template
 
 
-def build_template(phone, tenant, sip_host, sip_port, statuses=None, family='t4x', dial_mode='standard'):
+def build_template(phone, tenant, sip_host, sip_port, statuses=None, family='t4x'):
     """Personalized 3CX template for T4/T5 or T7, preserving 3CX keys."""
     if family not in ('t4x', 't7x'):
         raise ValueError('Unbekannte Yealink-Vorlagenfamilie')
-    if dial_mode not in ('standard', 'callflow_alias') or (dial_mode == 'callflow_alias' and family != 't7x'):
-        raise ValueError('Unbekannter T7-Testmodus')
     source = SOURCE_TEMPLATE_T7 if family == 't7x' else SOURCE_TEMPLATE
     original = source.read_text('utf-8')
     if statuses is None:
         with conn() as db:
             statuses = db.execute('SELECT * FROM status_items WHERE tenant_id=? ORDER BY id',
                                   (tenant['id'],)).fetchall()
-    aliases = t7_callflow_aliases(statuses) if dial_mode == 'callflow_alias' else {}
+    aliases = t7_callflow_aliases(statuses) if family == 't7x' else {}
     assignments = {}
     for status in statuses:
         if status['blf_key'] is not None:
@@ -624,7 +622,7 @@ def build_template(phone, tenant, sip_host, sip_port, statuses=None, family='t4x
             label = validate_blf_label(label)
             pos = int(status['blf_key'])
             monitored = status['extension']
-            if dial_mode == 'callflow_alias' and status['callflow']:
+            if family == 't7x' and status['callflow']:
                 alias = aliases.get(str(status['id']))
                 if not alias:
                     raise ValueError(f'T7-Test: Callflow-Ziel von {status["slug"]} ist keine eindeutige rein numerische Nummer oder kollidiert mit einer internen BLF-Nummer')
@@ -638,18 +636,28 @@ def build_template(phone, tenant, sip_host, sip_port, statuses=None, family='t4x
                                 f'linekey.{pos}.label = {label}\n')
     if family == 't7x':
         original = apply_t7_linekeys(original, assignments)
-        if dial_mode == 'callflow_alias':
-            # Try to retain 3CX as the default outgoing account. These
-            # settings DO NOT guarantee that a BLF button uses account 1;
-            # its subscription is still bound to account 2. Device test.
-            default_account = 'features.default_account ='
-            switch_account = 'features.linekey_call_with_default_account ='
-            if original.count(default_account) != 1 or original.count(switch_account) != 1:
-                raise RuntimeError('T7-Vorlage: Waehlkonto-Konfiguration nicht eindeutig')
-            original = re.sub(r'(?m)^features.default_account[ \t]*=[^\r\n]*$',
-                              'static.features.default_account = 1\nfeatures.default_account = 1', original, count=1)
-            original = re.sub(r'(?m)^features.linekey_call_with_default_account[ \t]*=[^\r\n]*$',
-                              'features.linekey_call_with_default_account = 0', original, count=1)
+        # T73W: like the previously working T4/T5 experimental configuration,
+        # enable Enhanced BLF handling. Unlike the old *fixed* 951$Tinvite$
+        # macro, 'newcall' uses the number of the pressed key. The 3CX CFD
+        # number is subscribed as a tenant-scoped Asterisk BLF alias above.
+        # This is a hardware test: Yealink does not document that 'newcall'
+        # changes the SIP account from the BLF-associated account 2 to 1.
+        settings = {
+            'features.default_account': '1',
+            'features.linekey_call_with_default_account': '0',
+            'blf.enhanced.idle.enable': '1',
+            'blf.enhanced.idle.idle.action': 'newcall',
+            'blf.enhanced.talking.enable': '1',
+            'blf.enhanced.talking.idle.action': 'newcall',
+        }
+        for key, value in settings.items():
+            matcher = rf'(?m)^{re.escape(key)}[ \t]*=[^\r\n]*$'
+            original, matched = re.subn(matcher, f'{key} = {value}', original)
+            if matched != 1:
+                raise RuntimeError(f'T7-Vorlage: Parameter {key} fehlt oder ist doppelt vorhanden')
+        # Yealink documents the default-account parameter with a static prefix.
+        original = original.replace('features.default_account = 1',
+                                    'static.features.default_account = 1\nfeatures.default_account = 1', 1)
 
     # Modify stock 3CX BLF blocks *in place*. Keep all non-mapped positions and
     # models untouched, including the existing BLF and non-linekey logic.
@@ -849,16 +857,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     family = parse_qs(urlsplit(self.path).query).get('family',['t4x'])[0]
                     if family not in ('t4x', 't7x'):
                         self.error(400, 'Unbekannte Yealink-Vorlagenfamilie');return
-                    dial_mode = parse_qs(urlsplit(self.path).query).get('dial_mode',['standard'])[0]
-                    if dial_mode not in ('standard', 'callflow_alias') or (family != 't7x' and dial_mode != 'standard'):
-                        self.error(400, 'Unbekannter T7-Testmodus');return
-                    try: content=build_template(p,t,SIP_HOST,SIP_PORT,family=family,dial_mode=dial_mode)
+                    if 'dial_mode' in parse_qs(urlsplit(self.path).query):
+                        self.error(400, 'Veralteter T7-Download. Bitte den einzigen T7-Link im Portal verwenden.');return
+                    try: content=build_template(p,t,SIP_HOST,SIP_PORT,family=family)
                     except ValueError as ex: self.error(400,str(ex));return
                     except (OSError,RuntimeError) as ex: self.error(500,str(ex));return
-                    suffix = '-alias-test' if dial_mode == 'callflow_alias' else ''
-                    filename = f'blf-{t["slug"]}-{p["id"]}-{family}{suffix}.xml'
+                    filename = f'blf-{t["slug"]}-{p["id"]}-{family}.xml'
                     self.output(200,content,'application/xml; charset=utf-8',{'Content-Disposition':f'attachment; filename="{filename}"'});return
-                out=f'<p><a href="/admin/tenants/{t["id"]}">← Kunde</a></p><h1>{e(p["label"])}</h1><div class="card"><h2>SIP-Konto 2</h2><p>Server: <code>{e(SIP_HOST)}:{SIP_PORT}/UDP</code></p><p>Benutzer / Auth-Name: <code>{e(p["sip_user"])}</code></p><p>Passwort:</p><div class="secret">{e(p["sip_password"])}</div><form method="post" action="/admin/phones/{p["id"]}/template">{csrf_field(session)}<label>Modellfamilie</label><select name="family"><option value="t4x">T4/T5</option><option value="t7x">T7 Ein-Tasten-Test (T73W usw.)</option></select><label>Individuelle Beschriftung fuer Taste 1 (ueberschreibt Kundenlabel)</label><input name="blf_label" value="{e(p["blf_label"])}" maxlength="40" required><p><button type="submit">Label speichern und 3CX-XML herunterladen</button></p></form><p class="muted">Voreinstellung: Status. Kunden-Tastenplan oben konfigurieren; diese Beschriftung ist nur ein optionaler Telefon-spezifischer Override fuer Taste 1.</p><p><a class="button secondary" href="/admin/phones/{p["id"]}/template?family=t4x">T4/T5 XML herunterladen</a> <a class="button secondary" href="/admin/phones/{p["id"]}/template?family=t7x&amp;dial_mode=callflow_alias">T7 Ein-Tasten-Test (Callflownummer je BLF)</a> <a class="button secondary" href="/admin/phones/{p["id"]}/template?family=t7x">T7 bisherige 900x-Vorlage (Rueckfall)</a></p><p class="muted">T7 Ein-Tasten-Test: Jede konfigurierte Status-Taste abonniert den Asterisk-Status unter ihrer eigenen 3CX-Callflownummer (z.B. Taste 6: 956 statt interner 9006). Der Status bleibt unveraendert. Die Taste ist weiterhin BLF ueber SIP-Konto 2; ob das T73W die Wahl ueber Konto 1 ausloest, ist firmwareabhaengig und noch nicht nachgewiesen. 3CX muss den Export wie gewohnt provisionieren. Bitte erst EIN Testtelefon verwenden. Doppelte Callflownummern und Konflikte mit internen BLF-Nummern sind in diesem Modus nicht erlaubt.</p><p class="muted">Vertraulich: XML enthält SIP-Zugangsdaten und gehört nicht ins öffentliche GitHub.</p></div>'
+                out=f'<p><a href="/admin/tenants/{t["id"]}">← Kunde</a></p><h1>{e(p["label"])}</h1><div class="card"><h2>SIP-Konto 2</h2><p>Server: <code>{e(SIP_HOST)}:{SIP_PORT}/UDP</code></p><p>Benutzer / Auth-Name: <code>{e(p["sip_user"])}</code></p><p>Passwort:</p><div class="secret">{e(p["sip_password"])}</div><form method="post" action="/admin/phones/{p["id"]}/template">{csrf_field(session)}<label>Modellfamilie</label><select name="family"><option value="t4x">T4/T5</option><option value="t7x">T7 (T73W usw.)</option></select><label>Individuelle Beschriftung fuer Taste 1 (ueberschreibt Kundenlabel)</label><input name="blf_label" value="{e(p["blf_label"])}" maxlength="40" required><p><button type="submit">Label speichern und 3CX-XML herunterladen</button></p></form><p class="muted">Voreinstellung: Status. Kunden-Tastenplan oben konfigurieren; diese Beschriftung ist nur ein optionaler Telefon-spezifischer Override fuer Taste 1.</p><p><a class="button secondary" href="/admin/phones/{p["id"]}/template?family=t4x">T4/T5 XML herunterladen</a> <a class="button secondary" href="/admin/phones/{p["id"]}/template?family=t7x">T7 XML herunterladen</a></p><p class="muted">T7 XML: Status-BLF verwendet pro Taste einen Asterisk-Alias unter der gespeicherten Callflownummer. Enhanced BLF mit dynamischem newcall ist aktiviert. Ob ein T73W damit wirklich ueber SIP-Konto 1 statt 2 waehlt, ist nicht nachgewiesen. Keine zweite T7-Vorlage. Bitte zuerst EIN Testtelefon provisionieren. Callflow-Ziele muessen numerisch und innerhalb des Kunden eindeutig sein.</p><p class="muted">Vertraulich: XML enthält SIP-Zugangsdaten und gehört nicht ins öffentliche GitHub.</p></div>'
                 out += (f'<div class="card"><details><summary>Telefon dauerhaft löschen</summary>'
                         '<p class="sub">Das SIP-Konto wird aus der aktiven Asterisk-Konfiguration entfernt. Ein Export dieser XML wird anschließend nicht mehr möglich sein.</p>'
                         f'<form method="post" action="/admin/phones/{p["id"]}/delete">{csrf_field(session)}'
@@ -1087,11 +1093,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     export_phone = dict(p)
                     export_phone['blf_label'] = label
                     family = f.get('family','t4x')
-                    # The existing form's T7 selection should create the
-                    # explicit one-key pilot. The old T7 export remains
-                    # available from the separate 900x fallback GET link.
-                    dial_mode = f.get('dial_mode','callflow_alias' if family == 't7x' else 'standard')
-                    content = build_template(export_phone, t, SIP_HOST, SIP_PORT, family=family, dial_mode=dial_mode)
+                    content = build_template(export_phone, t, SIP_HOST, SIP_PORT, family=family)
                 except ValueError as ex:
                     self.error(400, str(ex));return
                 except (OSError, RuntimeError) as ex:
@@ -1099,7 +1101,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 db.execute('UPDATE phones SET blf_label=? WHERE id=?', (label, pid))
                 db.commit()
                 self.output(200, content, 'application/xml; charset=utf-8',
-                            {'Content-Disposition':f'attachment; filename="blf-{t["slug"]}-{p["id"]}-{family}{"-alias-test" if dial_mode == "callflow_alias" else ""}.xml"'})
+                            {'Content-Disposition':f'attachment; filename="blf-{t["slug"]}-{p["id"]}-{family}.xml"'})
                 return
             m=re.fullmatch(r'/admin/phones/(\d+)/(active|delete)',path)
             if m:

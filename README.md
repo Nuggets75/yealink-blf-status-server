@@ -1,19 +1,35 @@
 
-## v1.7.1 – T7 Ein-Tasten-Test mit BLF-Alias
+## v1.7.2 – Ein T7-Download, gezielter Enhanced-BLF-Test
 
-Beim T73W kann in der Telefon-Ansicht nun **T7 Ein-Tasten-Test
-(Callflownummer je BLF)** heruntergeladen werden. Damit wird je Status-
-Taste der BLF-Hint unter der im Portal festgelegten Callflownummer
-abonnierbar gemacht: `9006` bleibt die interne Kennung fuer die CFD-API,
-`956` wird Alias auf denselben Zustand und `linekey.6.value` im T73W-XML.
-Unbenutzte Tasten bleiben bei 3CX; T4-/T5-XML unveraendert.
+Die bisher **zwei** angebotenen T7-Downloads wurden durch **genau einen**
+Button **„T7 XML herunterladen“** ersetzt. Der alte T7-900x-Rückfall-Export
+ist aus dem Portal und aus den Download-Routen entfernt. T4/T5 bleibt eine
+**eigene Modellfamilie** mit eigenem, unverändertem Download.
 
-Der Modus ist **nicht produktiv verifiziert**: Die Yealink-BLF ist weiterhin
-auf Account 2 registriert. Auch wenn die Tastennummer jetzt `956` lautet,
-kann der Telefon-INVITE noch an Asterisk statt 3CX gehen und fehlschlagen.
-Der Statusserver baut keine SIP-Verbindung zu 3CX auf. Vor Produktivbetrieb
-SIP-INVITE-Pfad pruefen; eine Rueckfall-T7-XML steht im Portal bereit.
-Siehe MIGRATION.md fuer eine konkrete Testanleitung.
+Die T7-Konfiguration verwendet weiterhin **pro Status den jeweiligen
+Callflow als Asterisk-BLF-Alias**: Status `9006` und Alias `956` verweisen
+auf denselben Asterisk-Status; Taste 6 abonniert `956` auf SIP-Konto 2.
+Die internen 900x-Nummern, die Statusgruppen und die CFD-API bleiben
+unverändert. Für T7 aktiviert der Export jetzt versuchsweise dieselbe
+**Enhanced-BLF-Verhaltensklasse** wie in der vorherigen T4/T5-Erprobung.
+Deren Aktion lautet aber bewusst `newcall` statt einer hartcodierten
+`951$Tinvite$`, damit jede Taste ihre eigene Nummer beibehält.
+
+**Unverändert offene Grenze:** Der T73W-Test hat gezeigt, dass die
+bisherige Alias-Variante zwar die korrekte Zielnummer, aber offenbar das
+**falsche SIP-Konto 2** verwendet. `newcall` ist ein durch Yealink
+dokumentierter BLF-Aktionswert, aber der Hersteller garantiert damit
+**keine getrennte Auswahl des Wählkontos**. Dieser Export ist daher nur ein
+gezielter Versuch am Testgerät und **keine nachgewiesene Ein-Tasten-Lösung**.
+Für eine verlässliche Produktivfreigabe muss ein ausgehendes `INVITE`
+über Konto 1 an der 3CX nachgewiesen sein. Wir bauen keine Asterisk-
+Verbindung zur 3CX auf. Wenn die neue Aktion weiter über Konto 2 wählt,
+ist die Beschränkung nicht durch das Verdoppeln von Downloads lösbar.
+
+Vorher `asterisk-state` sichern, GitHub-Dateien ersetzen, Dockhand-Image
+**neu bauen**, Stack aktualisieren. XML erneut aus Portal herunterladen,
+in 3CX hinterlegen und **zunächst nur ein T73W** provisionieren.
+Keine neuen Umgebungsvariablen oder Datenbankänderungen.
 
 ## Neu in v1.7: Exklusive Statusgruppen – sieben Notdienste mit einem CFD-Aufruf
 
