@@ -1,10 +1,112 @@
+## Neu in v1.7: Exklusive Statusgruppen – sieben Notdienste mit einem CFD-Aufruf
+
+**Problem:** Bei einer Notdienstschaltung ist immer nur genau einer von sieben
+Statuswerten aktiv. Bisher musste der 3CX Call Flow Designer den bisherigen
+Notdienst ausschalten und danach alle anderen Statuswerte einzeln setzen.
+
+**Lösung:** Unter **Kunde → Exklusive Statusgruppen** eine Gruppe, etwa
+`notdienst`, anlegen. Die sieben bestehenden Statusanzeigen als Mitglieder
+anhaken und **Gruppe speichern**. Mindestens zwei Mitglieder sind erforderlich.
+Falls aktuell mehrere Mitgliedsstatus auf EIN stehen, diese zunächst bis auf
+höchstens einen auf AUS stellen. Ein Status darf nur in einer Gruppe stehen.
+
+Danach reicht genau **ein unveränderter API-Aufruf** je Schaltvorgang:
+
+```http
+POST /v1/status/anp
+X-API-Key: <API-Schlüssel dieses Kunden>
+Content-Type: application/json
+
+{"value":1}
+```
+
+Wenn `anp` einer exklusiven Gruppe zugeordnet ist, wird `anp` auf **BUSY/Rot**
+gesetzt und **jedes andere Gruppenmitglied** auf **NOT_INUSE/Grün**. Die
+Statusdaten aller Mitglieder werden in einer gemeinsamen SQLite-Transaktion
+aktualisiert. Über SIP/Asterisk werden die Anzeigen technisch nacheinander
+synchronisiert (zunächst AUS, zuletzt der neue EIN-Wert). Diese Nachrichten
+sind nicht gleichzeitig; bei einer CLI-Störung wird eine Wiederherstellung der
+alten Asterisk-Zustände versucht und die API meldet **503**. CFD sollte
+Fehler prüfen und den gewünschten Aktivierungs-POST wiederholen können.
+
+Der gewohnte `POST /v1/status/NAME` mit `{ "value": 0 }` schaltet weiterhin
+nur **diesen** Status aus. Alle Statuswerte **ohne exklusive Gruppe** bleiben
+vollständig unabhängig; die URLs und pro-Kunde-API-Schlüssel bleiben gleich.
+
+**CFD-Umbau:** Von den bisher sieben HTTP Request/WebInteraction-Komponenten
+pro Schaltvorgang nur die Anfrage **`{ "value": 1 }` für den neu aktiven
+Notdienst** behalten. Sechs Aus-Schalt-Requests entfernen. Der 3CX-Callflow
+muss den neuen Notdienst zuerst in der 3CX-Konfiguration festlegen und danach
+**genau einmal** die passende API informieren. Der Statusserver fragt die
+3CX weiterhin niemals selbst ab. Bei anderen 3CX-Änderungswegen muss die
+Statusmeldung ebenfalls ausgelöst werden.
+
+**Kein neues Yealink-Template erforderlich:** Die Gruppenlogik betrifft nur
+die serverseitigen Statusänderungen, nicht die SIP-Zugangsdaten oder die
+BLF-Tastenpositionen. Die in v1.6 ergänzte separate T7X-Vorlage bleibt
+enthalten. Bestehende Kunden, Statuswerte und API-Keys bleiben erhalten.
+
+**Update:** `asterisk-state` sichern, GitHub-Dateien aktualisieren, in
+Dockhand das **Docker-Image neu bauen und redeployen**; persistentes Volume
+beibehalten. Die Datenbank erhält automatisch die Tabelle `status_groups` und
+die nullable Spalte `status_items.group_id`. Bisherige Statuswerte sind
+zunächst keiner Gruppe zugeordnet; Gruppen werden bewusst nicht automatisch
+aus Namen geraten. Es sind **keine neuen Dockhand-Variablen** erforderlich.
+
+---
+
+## Neu in v1.6: Yealink T7-Serie / T73W
+
+Die bisherige T4-/T5-Vorlage bleibt unverändert verfügbar. Zusätzlich enthält das
+Projekt die vom Benutzer bereitgestellte **3CX-T7X-Originalvorlage** als
+`templates/source-yealinkT7X.ph.xml`. Die Weboberfläche bietet am jeweiligen
+Telefon jetzt **zwei getrennte XML-Downloads**:
+
+- **T4/T5 XML herunterladen** (`/admin/phones/<ID>/template?family=t4x`)
+- **T7 XML herunterladen** (`/admin/phones/<ID>/template?family=t7x`)
+
+Die T7-XML unterstützt die in der bereitgestellten 3CX-Vorlage enthaltenen Modelle
+**T73U, T73W, T74U, T74W, T77U, T85W und T87W**. Insbesondere T73W hat die
+User-Agent-Kennung `SIP-T73W` und die benutzerdefinierte gemeinsame Konfiguration
+`y200000000183.cfg` (Original: `y000000000183.cfg`). Die Modellnamen im XML-Header
+und im y-Dateiabschnitt stimmen überein. Das separate Präfix `y200...` vermeidet
+Kollisionen mit den T4-/T5-Dateien `y100...` innerhalb derselben 3CX. Bei schon
+bestehenden anderen eigenen Vorlagen muss auch dieses Präfix auf Eindeutigkeit
+geprüft werden.
+
+Die generierte T7-Vorlage erhält den **unveränderten 3CX-Account 1** und den
+individuellen **Asterisk-SIP-Account 2** für das jeweilige Telefon. Die im
+Kundenportal ausgewählten Statusanzeigen werden in **allen vier T7-
+Modellgruppen** exakt in den betreffenden nativen 3CX-Tastenblöcken ersetzt;
+unbelegte Tasten, Tasten für Erweiterungsmodule und die ursprünglichen
+3CX-Verzweigungen bleiben unverändert. Die interne BLF-Nummer ist weiterhin
+kundenspezifisch (z. B. 9001).
+
+**Installation:** GitHub-Dateien vollständig ersetzen, in Dockhand **Docker-Image
+neu bauen und redeployen**, bestehendes Volume `asterisk-state` beibehalten.
+Eine Migration oder Änderung der API-Schlüssel/SIP-Zugangsdaten ist nicht nötig.
+Anschließend Telefon im Portal aufrufen, T7-XML herunterladen, in 3CX als
+Custom Template für das T73W-Modell hinterlegen und zunächst ein einzelnes
+T73W reprovisionieren. In der 3CX-Ansicht der erzeugten MAC-Config prüfen:
+`account.2.enable = 1`, `linekey.N.type = 16`, `linekey.N.line = 2`,
+`linekey.N.value = <interne BLF-Nummer>` und korrekte Modell-y-Datei.
+
+**Stand der Verifikation:** XML-Struktur, vollständige Modellnamen, vier
+Tastenblöcke, SIP-Account 2, mehrere Statusanzeigen, nicht zugeordnete 3CX-
+Tasten und Web-Downloads sind automatisiert geprüft. Eine echte 3CX-
+Provisionierung und der Callflow-Tastendruck am T73W wurden **nicht** getestet.
+Die im Portal gespeicherte `callflow`-Nummer wird derzeit **nicht** automatisch
+als eigenständige Tastendruck-Aktion in die XML ausgegeben (auch nicht bei T4/T5).
+
+---
+
 ## Update v1.5.1 (Ein-Tasten-Belegung)
 
 Die optionale zweite 3CX-Anruftaste wurde entfernt. Status, BLF-Taste und zugehoerige Callflownummer liegen in derselben Portal-Zuordnung. Der XML-Generator gibt weiterhin nur den BLF-Status der einzelnen Taste aus; die individuelle Anrufaktion ist noch nicht pro Taste implementiert. Bitte die beim Benutzer funktionierende Telefonvorlage als Grundlage fuer diesen Teil verwenden.
 
 # Yealink BLF Control Center – zentraler Multi-Tenant-Statusserver
 
-Version: **1.5 Test-/Pilotversion** · ein Asterisk mit PJSIP, Python-API und browserbasierter Kundenverwaltung · keine Verbindung *vom Server zur 3CX*.
+Version: **1.7 Test-/Pilotversion** · ein Asterisk mit PJSIP, Python-API und browserbasierter Kundenverwaltung · keine Verbindung *vom Server zur 3CX*.
 
 ## Funktionsprinzip
 
@@ -88,7 +190,7 @@ Sicherheitsmaßnahmen: Admin-Zugriff auf `/admin` über Nginx nach Möglichkeit 
 2. **Neuen Kunden anlegen** (`name`, eindeutige `slug`-Kennung). Standardstatus `spontanschaltung` mit BLF-Nummer `9001` wird automatisch eingerichtet.
 3. API-Schlüssel nach der Anlage sicher verwahren. Bei Schlüsseln aus Version 1.2 kann er später nach erneuter Admin-Passwortprüfung unter **API-Schlüssel anzeigen** eingesehen werden. Schlüssel aus der alten Version lassen sich nur anzeigen, wenn der frühere `API_TOKEN` noch bekannt ist; sonst einmalig **API-Schlüssel neu erzeugen** verwenden (alter Schlüssel verliert dann sofort seine Gültigkeit).
 4. Ein **Telefon hinzufügen**, Bezeichnung eingeben. Das neue SIP-Konto wird serverseitig erzeugt und Asterisk neu geladen.
-5. Beim Kunden unter **Statusanzeigen und Tastenplan** pro Status die BLF-Taste, Beschriftung, Callflownummer einstellen. Anschließend beim Telefon **Tastenplan / XML herunterladen** auswählen. Das bisherige individuelle Telefonlabel für Taste 1 bleibt verfügbar.
+5. Beim Kunden unter **Statusanzeigen und Tastenplan** pro Status BLF-Taste, Beschriftung und Callflownummer einstellen. Anschließend beim Telefon **Tastenplan / XML herunterladen** öffnen und die gewünschte Modellfamilie **T4/T5 oder T7** auswählen. Das ältere individuelle Telefonlabel für Taste 1 bleibt vorerst als Kompatibilitätsfeld verfügbar.
 6. Kunden bei Bedarf deaktivieren, zusätzliche Statusressourcen (z. B. `notbetrieb`) hinzufügen und aktuelle Zustände im Webinterface überprüfen. Die interne BLF-Nummer wird automatisch vergeben.
 
 **Wichtig:** Der Template-Download ist personalisiert und enthält das SIP-Passwort für Account 2. **Nicht auf öffentliches GitHub hochladen**, nicht unverschlüsselt versenden.
@@ -106,9 +208,9 @@ Die beigefügte Originalvorlage `templates/source-yealinkT4x.ph.xml` stammt aus 
 
 Unterstützte Zielgruppen der spezifischen Belegung sind die aus v1.4 bekannten T46S/T54W-Modelle sowie T40G, T42G, T46G (Modellname in 3CX: Yealink T46) und T48G. Pro Gerät nur tatsächlich vorhandene Tasten belegen; die höchstmögliche physische Tastennummer ist modellabhängig.
 
-**Einbindung in 3CX:** Nach 3CX-Anleitung ein Custom Phone Template für den jeweiligen Kunden anlegen und das personalisierte XML als Basis verwenden, z. B. unter dem vorgesehenen `CustomTemplates/phones/`-Verzeichnis auf einer selbst verwalteten Installation. Bei einer per 3CX-UI erzeugten Vorlagenkopie beachten, dass Namen, Modelle und y-Dateinamen zueinander passen. Je nach 3CX-Edition/Hosting kann der Zugriff auf die Vorlagen eingeschränkt sein. Das **Ändern eines Custom Templates hebt die normale 3CX-Unterstützung für das Telefon teilweise auf**. Vor Einsatz immer `View Configuration` kontrollieren und eine gezielte Reprovisionierung **nur eines Testtelefons** durchführen. Die `y100...` Dateinamen müssen pro PBX eindeutig sein und gegebenenfalls angepasst werden, falls andere Custom Templates sie bereits verwenden.
+**Einbindung in 3CX:** Nach 3CX-Anleitung ein Custom Phone Template für den jeweiligen Kunden anlegen und das personalisierte XML als Basis verwenden, z. B. unter dem vorgesehenen `CustomTemplates/phones/`-Verzeichnis auf einer selbst verwalteten Installation. Bei einer per 3CX-UI erzeugten Vorlagenkopie beachten, dass Namen, Modelle und y-Dateinamen zueinander passen. Je nach 3CX-Edition/Hosting kann der Zugriff auf die Vorlagen eingeschränkt sein. Das **Ändern eines Custom Templates hebt die normale 3CX-Unterstützung für das Telefon teilweise auf**. Vor Einsatz immer `View Configuration` kontrollieren und eine gezielte Reprovisionierung **nur eines Testtelefons** durchführen. Die `y100...` (T4/T5) bzw. `y200...` (T7) Dateinamen müssen pro PBX eindeutig sein und gegebenenfalls angepasst werden, falls andere Custom Templates sie bereits verwenden.
 
-**3CX-Tests nach Reprovisionierung:** Account 1 weiterhin registriert, Account 2 registriert, nur die im Kundenportal ausgewählten BLF-/3CX-Kurzwahltasten werden gesetzt, die übrigen Tasten bleiben bei 3CX. Die zugehörige IP-Phone-Template-Dokumentation ist in der 3CX-Webseite beschrieben: https://www.3cx.com/docs/custom-ip-phone-templates/
+**3CX-Tests nach Reprovisionierung:** Account 1 weiterhin registriert, Account 2 registriert, nur die im Kundenportal ausgewählten BLF-Status-Tasten werden gesetzt, die übrigen Tasten bleiben bei 3CX. Die zugehörige IP-Phone-Template-Dokumentation ist in der 3CX-Webseite beschrieben: https://www.3cx.com/docs/custom-ip-phone-templates/
 
 Die mitgelieferte Datei `templates/BEISPIEL-KEINE-ECHTEN-ZUGANGSDATEN.xml` ist **nur ein Muster mit Platzhalterwerten**; sie ist nicht direkt für eine Kundenanlage geeignet. Das richtige XML wird über `/admin` nach dem Anlegen des Telefons exportiert.
 

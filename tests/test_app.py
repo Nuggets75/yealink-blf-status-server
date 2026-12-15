@@ -22,6 +22,7 @@ class BLFTests(unittest.TestCase):
         blf.PJSIP_PATH = blf.STATE_DIR/'pjsip.conf'
         blf.EXT_PATH = blf.STATE_DIR/'extensions.conf'
         blf.SOURCE_TEMPLATE=SRC/'templates'/'source-yealinkT4x.ph.xml'
+        blf.SOURCE_TEMPLATE_T7=SRC/'templates'/'source-yealinkT7X.ph.xml'
         os.environ['ADMIN_PASSWORD'] = 'UnitTestAdminPasswordIsVeryLong123'
         os.environ['SIP_PASSWORD'] = 'legacy_password_1234567890'
         os.environ['API_TOKEN'] = 'legacy_api_token_12345678901234567890123456789'
@@ -61,6 +62,144 @@ class BLFTests(unittest.TestCase):
         return self.call('POST',path,urlencode({'csrf':self.csrf,**params}),{'Content-Type':'application/x-www-form-urlencoded'})
     def api(self,key,val,path='/v1/status'):
         return self.call('POST',path,'{"value":'+str(val)+'}',{'Content-Type':'application/json','X-API-Key':key})
+    def _create_exclusive_test_group(self, slugs=None):
+        """Set up seven statuses, grouped as a mutually exclusive service."""
+        self.login()
+        slugs = slugs or ['spontanschaltung','anp','berta','carla','doris','emil','frank']
+        for name in slugs:
+            if name == 'spontanschaltung':
+                continue
+            code,_,_ = self.form('/admin/tenants/1/status', {
+                'slug':name,'display_label':name.upper(),'blf_key':'','callflow':''})
+            self.assertEqual(code,303)
+        with blf.conn() as db:
+            rows = db.execute('SELECT id,slug FROM status_items WHERE tenant_id=1 ORDER BY extension').fetchall()
+        params = {'group_slug':'notdienst'}
+        params.update({f'member_{r["id"]}':'1' for r in rows})
+        code,_,_ = self.form('/admin/tenants/1/group',params)
+        self.assertEqual(code,303)
+        return slugs
+
+    def test_exclusive_group_switches_seven_with_one_existing_status_post(self):
+        names = self._create_exclusive_test_group()
+        key = os.environ['API_TOKEN']
+        html_code,html,_ = self.call('GET','/admin/tenants/1')
+        self.assertEqual(html_code,200)
+        self.assertIn('Exklusive Statusgruppen',html)
+        self.assertIn('notdienst',html)
+        self.commands.clear()
+        code,body,_ = self.api(key,1,'/v1/status/anp')
+        self.assertEqual(code,200)
+        self.assertIn('"status":"anp"',body)
+        self.assertEqual(len([s for s in self.commands if s.startswith('devstate change')]),7)
+        with blf.conn() as db:
+            rows = db.execute('SELECT slug,value FROM status_items WHERE tenant_id=1').fetchall()
+            self.assertEqual({r['slug']:r['value'] for r in rows},
+                             {name: 1 if name=='anp' else 0 for name in names})
+        self.assertLess(self.commands.index('devstate change Custom:blf_t1_spontanschaltung NOT_INUSE'),
+                        self.commands.index('devstate change Custom:blf_t1_anp BUSY'))
+        self.commands.clear()
+        self.assertEqual(self.api(key,1,'/v1/status/berta')[0],200)
+        with blf.conn() as db:
+            states = {r['slug']:r['value'] for r in db.execute('SELECT slug,value FROM status_items WHERE tenant_id=1')}
+            self.assertEqual(states['anp'],0)
+            self.assertEqual(states['berta'],1)
+            self.assertEqual(sum(states.values()),1)
+        self.assertEqual(self.api(key,0,'/v1/status/berta')[0],200)
+        with blf.conn() as db:
+            self.assertEqual(db.execute('SELECT SUM(value) FROM status_items WHERE tenant_id=1').fetchone()[0],0)
+
+    def test_exclusive_groups_isolated_from_other_tenants_and_ungrouped(self):
+        self._create_exclusive_test_group()
+        code,body,_ = self.form('/admin/tenants', {'name':'Kunde zwei','slug':'kunde-zwei'})
+        self.assertEqual(code,200)
+        other_key = re.search('class="secret">(blf_[^<]+)</div>',body).group(1)
+        with blf.conn() as db:
+            tid = db.execute("SELECT id FROM tenants WHERE slug='kunde-zwei'").fetchone()[0]
+        code,_,_ = self.form(f'/admin/tenants/{tid}/status', {'slug':'anp','display_label':'ANP','blf_key':'2'})
+        self.assertEqual(code,303)
+        self.assertEqual(self.api(other_key,1,'/v1/status/anp')[0],200)
+        with blf.conn() as db:
+            self.assertEqual(db.execute('SELECT value FROM status_items WHERE tenant_id=? AND slug=?',
+                                        (tid,'anp')).fetchone()[0],1)
+        self.assertEqual(self.api(os.environ['API_TOKEN'],1,'/v1/status/berta')[0],200)
+        with blf.conn() as db:
+            self.assertEqual(db.execute('SELECT value FROM status_items WHERE tenant_id=? AND slug=?',
+                                        (tid,'anp')).fetchone()[0],1)
+        self.assertEqual(self.api(os.environ['API_TOKEN'],1,'/v1/status/ghost')[0],404)
+        self.assertEqual(self.api(other_key,1,'/v1/status/berta')[0],404)
+
+    def test_exclusive_group_requires_valid_members_and_can_be_removed(self):
+        self.login()
+        with blf.conn() as db:
+            sid = db.execute("SELECT id FROM status_items WHERE tenant_id=1 AND slug='spontanschaltung'").fetchone()[0]
+        path='/admin/tenants/1/group'
+        self.assertEqual(self.form(path,{'group_slug':'notdienst',f'member_{sid}':'1'})[0],400)
+        self.assertEqual(self.form(path,{'group_slug':'bad name',f'member_{sid}':'1'})[0],400)
+        self.assertEqual(self.form(path,{'group_slug':'notdienst',f'member_{sid}':'1','member_999999':'1'})[0],400)
+        self._create_exclusive_test_group()
+        with blf.conn() as db:
+            groups=db.execute('SELECT id FROM status_groups WHERE tenant_id=1').fetchall()
+            self.assertEqual(len(groups),1)
+        self.assertEqual(self.form('/admin/tenants/1/group-delete',{'group_slug':'notdienst'})[0],400)
+        self.assertEqual(self.form('/admin/tenants/1/group-delete',{'group_slug':'notdienst','confirm':'1'})[0],303)
+        with blf.conn() as db:
+            self.assertEqual(db.execute('SELECT COUNT(*) FROM status_groups WHERE tenant_id=1').fetchone()[0],0)
+            self.assertEqual(db.execute('SELECT COUNT(*) FROM status_items WHERE tenant_id=1 AND group_id IS NOT NULL').fetchone()[0],0)
+        self.commands.clear()
+        self.assertEqual(self.api(os.environ['API_TOKEN'],1,'/v1/status/berta')[0],200)
+        self.assertEqual(len([s for s in self.commands if s.startswith('devstate change')]),1)
+
+    def test_exclusive_group_cli_error_preserves_database_and_attempts_rollback(self):
+        self._create_exclusive_test_group()
+        self.assertEqual(self.api(os.environ['API_TOKEN'],1,'/v1/status/anp')[0],200)
+        original_ast = blf.ast
+        seen=[]
+        def fail_third(cmd,timeout=7):
+            seen.append(cmd)
+            return len(seen)!=3
+        blf.ast=fail_third
+        try:
+            status,_,_=self.api(os.environ['API_TOKEN'],1,'/v1/status/berta')
+            self.assertEqual(status,503)
+        finally:
+            blf.ast=original_ast
+        self.assertGreater(len(seen),3)  # includes attempt to restore already-sent states
+        with blf.conn() as db:
+            rows={r['slug']:r['value'] for r in db.execute('SELECT slug,value FROM status_items WHERE tenant_id=1')}
+            self.assertEqual(rows['anp'],1)
+            self.assertEqual(rows['berta'],0)
+            self.assertEqual(sum(rows.values()),1)
+
+    def test_exclusive_group_membership_conflict_and_tenant_deletion(self):
+        self._create_exclusive_test_group()
+        with blf.conn() as db:
+            ids={r['slug']:r['id'] for r in db.execute('SELECT slug,id FROM status_items WHERE tenant_id=1')}
+        self.assertEqual(self.form('/admin/tenants/1/group',{
+            'group_slug':'anderer-notdienst',
+            f'member_{ids["anp"]}':'1', f'member_{ids["berta"]}':'1'})[0],409)
+        with blf.conn() as db:
+            self.assertEqual(db.execute('SELECT COUNT(*) FROM status_groups WHERE tenant_id=1').fetchone()[0],1)
+        self.assertEqual(self.form('/admin/tenants/1/delete',{
+            'confirm':'testanlage','password':'UnitTestAdminPasswordIsVeryLong123'})[0],303)
+        with blf.conn() as db:
+            self.assertEqual(db.execute('SELECT COUNT(*) FROM status_groups').fetchone()[0],0)
+            self.assertEqual(db.execute('SELECT COUNT(*) FROM status_items').fetchone()[0],0)
+
+    def test_exclusive_group_migration_keeps_legacy_statuses_and_api(self):
+        with blf.conn() as db:
+            old = db.execute('SELECT id,tenant_id,slug,extension,value,changed_at,display_label,blf_key,callflow,callflow_key FROM status_items').fetchall()
+            db.execute('ALTER TABLE status_items RENAME TO old_status_items')
+            db.execute('CREATE TABLE status_items (id INTEGER PRIMARY KEY, tenant_id INTEGER NOT NULL REFERENCES tenants(id), slug TEXT NOT NULL, extension INTEGER NOT NULL, value INTEGER NOT NULL DEFAULT 0, changed_at INTEGER NOT NULL, display_label TEXT NOT NULL DEFAULT "Status", blf_key INTEGER, callflow TEXT NOT NULL DEFAULT "", callflow_key INTEGER, UNIQUE(tenant_id,slug), UNIQUE(tenant_id,extension))')
+            for row in old:
+                db.execute('INSERT INTO status_items(id,tenant_id,slug,extension,value,changed_at,display_label,blf_key,callflow,callflow_key) VALUES(?,?,?,?,?,?,?,?,?,?)',tuple(row))
+            db.execute('DROP TABLE old_status_items')
+        blf.db_init()
+        with blf.conn() as db:
+            s=db.execute('SELECT slug,extension,group_id FROM status_items WHERE tenant_id=1').fetchone()
+            self.assertEqual((s['slug'],s['extension'],s['group_id']),('spontanschaltung',9001,None))
+        self.assertEqual(self.api(os.environ['API_TOKEN'],1)[0],200)
+
     def test_legacy_import(self):
         with blf.conn() as c:
             self.assertEqual(c.execute('SELECT sip_user FROM phones').fetchone()[0],'status01')
@@ -464,5 +603,97 @@ class BLFTests(unittest.TestCase):
         self.assertIn('linekey.26.value = 9001',xml)
         self.assertNotIn('linekey.27.value = 951',xml)
         self.assertIn('{IF ua=SIP-T40G}',xml) if 'linekey.1.value = 9001' in xml else None
+
+
+    def test_t7x_template_download_for_t73w_and_other_models(self):
+        self.login()
+        status, _, head = self.form('/admin/tenants/1/phone', {'label': 'T73W'} )
+        self.assertEqual(status, 303)
+        pid = int(re.search(r'/admin/phones/(\d+)/settings', head['Location']).group(1))
+        status, page, _ = self.call('GET', f'/admin/phones/{pid}/settings')
+        self.assertEqual(status, 200)
+        self.assertIn('template?family=t7x', page)
+        self.assertIn('template?family=t4x', page)
+        status, xml, headers = self.call('GET', f'/admin/phones/{pid}/template?family=t7x')
+        self.assertEqual(status, 200)
+        self.assertIn('-t7x.xml', headers['Content-Disposition'])
+        root = ET.fromstring(xml)
+        names = {m.attrib['ua']: m.text for m in root.findall('.//models/model')}
+        models = {'SIP-T73U', 'SIP-T73W', 'SIP-T74U', 'SIP-T74W', 'SIP-T77U', 'SIP-T85W', 'SIP-T87W'}
+        self.assertEqual(set(names), models)
+        cfg_names = {m.attrib['name'] for m in root.findall('.//filename/model')}
+        self.assertEqual(set(names.values()), cfg_names)
+        self.assertIn('y200000000183.cfg', xml)  # T73W
+        self.assertIn('y200000000186.cfg', xml)  # T73U
+        self.assertIn('y200000000184.cfg', xml)  # T74W
+        self.assertNotIn('y000000000183.cfg', xml)
+        self.assertEqual(xml.count('linekey.1.value = 9001'), 4)  # 4 model groups, 7 models
+        self.assertEqual(xml.count('linekey.1.line = 2'), 4)
+        self.assertEqual(xml.count('linekey.1.label = Status'), 4)
+        self.assertEqual(xml.count('account.2.enable = 1'), 1)
+        self.assertEqual(xml.count('account.2.password = '), 1)
+        self.assertIn('account.2.sip_server.1.address = blf.example.de', xml)
+        self.assertIn('account.1.sip_server.1.address = %%pbx_ip%%', xml)
+        self.assertIn('linekey.2.value = %%type%%', xml)
+        self.assertIn('{IF blf2}', xml)
+        self.assertIn('expansion_module.1.key.1', xml)
+        self.assertNotIn('linekey.1.value = 951', xml)
+
+    def test_t7x_multiple_status_key_positions_and_3cx_keys_untouched(self):
+        self.login()
+        with blf.conn() as db:
+            sid = db.execute('SELECT id FROM status_items WHERE tenant_id=1 AND extension=9001').fetchone()[0]
+        self.assertEqual(self.form('/admin/tenants/1/layout', {
+            'status_id': str(sid), 'display_label':'Spontan', 'blf_key':'5', 'callflow':'951'
+        })[0], 303)
+        self.assertEqual(self.form('/admin/tenants/1/status', {
+            'slug':'notbetrieb', 'display_label':'Notbetrieb', 'blf_key':'27', 'callflow':'953'
+        })[0], 303)
+        with blf.conn() as db:
+            p = dict(db.execute('SELECT * FROM phones WHERE tenant_id=1').fetchone())
+            t = dict(db.execute('SELECT * FROM tenants WHERE id=1').fetchone())
+        xml = blf.build_template(p, t, 'sip.example.org', 5062, family='t7x')
+        root = ET.fromstring(xml)
+        self.assertEqual(xml.count('linekey.5.value = 9001'), 4)
+        self.assertEqual(xml.count('linekey.27.value = 9002'), 4)
+        self.assertEqual(xml.count('linekey.5.label = Spontan'), 4)
+        self.assertEqual(xml.count('linekey.27.label = Notbetrieb'), 4)
+        self.assertEqual(xml.count('linekey.5.line = 2'), 4)
+        self.assertIn('linekey.1.value = %%type%%', xml)
+        self.assertIn('linekey.2.value = %%type%%', xml)
+        self.assertIn('linekey.26.value = %%type%%', xml)
+        self.assertNotIn('linekey.5.value = %%type%%', xml)
+        self.assertNotIn('linekey.27.value = %%type%%', xml)
+        # T4/T5 remains a distinct family, using its original models and y100 prefix.
+        t4 = blf.build_template(p, t, 'sip.example.org', 5062, family='t4x')
+        self.assertIn('y100000000066.cfg', t4)
+        self.assertIn('SIP-T54W', t4)
+        self.assertNotIn('SIP-T73W', t4)
+        self.assertNotIn('y200000000183.cfg', t4)
+        self.assertEqual(len(root.findall('.//models/model')), 7)
+
+    def test_t7x_template_rejects_bad_family_and_requires_admin(self):
+        self.login()
+        status, _, head = self.form('/admin/tenants/1/phone', {'label':'T7 security'})
+        pid = int(re.search(r'/admin/phones/(\d+)/settings', head['Location']).group(1))
+        self.assertEqual(self.call('GET', f'/admin/phones/{pid}/template?family=unknown')[0], 400)
+        with blf.conn() as db:
+            p = db.execute('SELECT * FROM phones WHERE id=?', (pid,)).fetchone()
+            t = db.execute('SELECT * FROM tenants WHERE id=1').fetchone()
+        with self.assertRaises(ValueError):
+            blf.build_template(p, t, 'sip.example.org', 5062, family='invalid')
+        self.cookie = None
+        self.assertEqual(self.call('GET', f'/admin/phones/{pid}/template?family=t7x')[0], 303)
+
+    def test_t7x_original_model_keys_remain_if_no_status_assigned(self):
+        self.login()
+        with blf.conn() as db:
+            p = dict(db.execute('SELECT * FROM phones WHERE tenant_id=1').fetchone())
+            t = dict(db.execute('SELECT * FROM tenants WHERE id=1').fetchone())
+        xml = blf.build_template(p,t,'sip.example.org',5062,statuses=[],family='t7x')
+        ET.fromstring(xml)
+        self.assertEqual(xml.count('linekey.1.value = %%type%%'), 4)
+        self.assertNotIn('linekey.1.value = 9001',xml)
+        self.assertIn('account.2.enable = 1',xml)
 
 if __name__=='__main__': unittest.main()
