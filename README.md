@@ -1,35 +1,59 @@
+# BLF Control Center v1.7.3 – T7-Anruf über 3CX-Profil 1 (Pilot)
 
-## v1.7.2 – Ein T7-Download, gezielter Enhanced-BLF-Test
+**Neu:** Das T73W kann weiterhin je Taste den Status über Asterisk/Account 2
+überwachen. Beim Tastendruck ruft es zunächst die zugehörige, mandantenlokale
+Asterisk-Callflow-Aliasnummer an (Taste 6: `956` überwacht intern `9006`).
+Asterisk beendet diesen Anruf und sendet nach einer kurzen Verzögerung eine
+**SIP-NOTIFY-Nachricht `Event: ACTION-URI` an dasselbe registrierte Telefon**.
+Darin stehen `key=number=956&outgoing_uri=...` und die **explizite SIP-Identität
+von 3CX-Account 1**. Damit wird der anschließende Anruf *vom Telefon selbst*
+über 3CX aufgebaut; Asterisk hat weiterhin keine Verbindung zur 3CX.
+Der bisherige globale `newcall`-Versuch ist für die T7-Tasten deaktiviert.
 
-Die bisher **zwei** angebotenen T7-Downloads wurden durch **genau einen**
-Button **„T7 XML herunterladen“** ersetzt. Der alte T7-900x-Rückfall-Export
-ist aus dem Portal und aus den Download-Routen entfernt. T4/T5 bleibt eine
-**eigene Modellfamilie** mit eigenem, unverändertem Download.
+## Einrichtung für das T73W
 
-Die T7-Konfiguration verwendet weiterhin **pro Status den jeweiligen
-Callflow als Asterisk-BLF-Alias**: Status `9006` und Alias `956` verweisen
-auf denselben Asterisk-Status; Taste 6 abonniert `956` auf SIP-Konto 2.
-Die internen 900x-Nummern, die Statusgruppen und die CFD-API bleiben
-unverändert. Für T7 aktiviert der Export jetzt versuchsweise dieselbe
-**Enhanced-BLF-Verhaltensklasse** wie in der vorherigen T4/T5-Erprobung.
-Deren Aktion lautet aber bewusst `newcall` statt einer hartcodierten
-`951$Tinvite$`, damit jede Taste ihre eigene Nummer beibehält.
+1. Das Docker-Volume `asterisk-state` inklusive `.api-key-fernet.key` sichern.
+2. GitHub-Dateien aktualisieren, in Dockhand **Image neu bauen** und Stack
+   redeployen; das vorhandene Volume weiterverwenden.
+3. Im Portal **Kunde → Telefon → 3CX-Profil 1 für T7-Tastendruck** öffnen.
+   Die SIP-Identität des **ersten Telefonkontos** eingeben, etwa
+   `123@pbx.kunde.de`. Sie muss **genau dem im T73W unter Account 1
+   verwendeten Benutzer/Registrar** entsprechen. **Nicht** die Callflownummer
+   `956` eintragen, und **kein** Passwort. Die SIP-Identität ist auf dem
+   Telefon oder in der 3CX-Provisionierung ersichtlich.
+4. **3CX-Profil 1 speichern**. Der Server erzeugt automatisch die getrennten
+   NOTIFY-Abschnitte für alle angelegten Callflow-Tasten dieses Telefons.
+5. Den **einzigen** Button **„T7 XML herunterladen“** verwenden,
+   in 3CX hinterlegen und zunächst **ein Test-T73W** neu provisionieren.
+6. Taste 6 drücken. Kontrollieren, ob `956` jetzt tatsächlich als **neues
+   INVITE über Account 1 zur 3CX** geht und die LED weiterhin Status `9006`
+   zeigt. Für sieben Tasten müssen alle sieben Zielnummern einzeln stimmen.
 
-**Unverändert offene Grenze:** Der T73W-Test hat gezeigt, dass die
-bisherige Alias-Variante zwar die korrekte Zielnummer, aber offenbar das
-**falsche SIP-Konto 2** verwendet. `newcall` ist ein durch Yealink
-dokumentierter BLF-Aktionswert, aber der Hersteller garantiert damit
-**keine getrennte Auswahl des Wählkontos**. Dieser Export ist daher nur ein
-gezielter Versuch am Testgerät und **keine nachgewiesene Ein-Tasten-Lösung**.
-Für eine verlässliche Produktivfreigabe muss ein ausgehendes `INVITE`
-über Konto 1 an der 3CX nachgewiesen sein. Wir bauen keine Asterisk-
-Verbindung zur 3CX auf. Wenn die neue Aktion weiter über Konto 2 wählt,
-ist die Beschränkung nicht durch das Verdoppeln von Downloads lösbar.
+**Wichtig:** Ohne gespeicherte 3CX-Profil-1-SIP-Identität wird der T7-XML-Export
+für belegte Callflow-Tasten ausdrücklich abgelehnt. Die bisherigen Account-2-
+Verbindungsversuche dürfen nicht als erfolgreiche 3CX-Wahl behandelt werden.
+Eine vorhandene `callflow`-Nummer muss **rein numerisch**, innerhalb des Kunden
+eindeutig und verschieden von internen BLF-Nummern sein.
 
-Vorher `asterisk-state` sichern, GitHub-Dateien ersetzen, Dockhand-Image
-**neu bauen**, Stack aktualisieren. XML erneut aus Portal herunterladen,
-in 3CX hinterlegen und **zunächst nur ein T73W** provisionieren.
-Keine neuen Umgebungsvariablen oder Datenbankänderungen.
+**Technik:** Generiert werden `pjsip_notify.conf`, ein Asterisk-Dialplanzweig
+pro Callback und ein asynchroner Worker `app/notify_dial.py`. Der ursprüngliche
+Account-2-Anruf wird mit Normal Clearing beendet; der Worker sendet die
+NOTIFY-Nachricht zeitversetzt (derzeit 1,2 s) über den registrierten
+Asterisk-PJSIP-Endpunkt. Nur dieser authentifizierte SIP-Endpunkt darf den
+jeweiligen Callback auslösen. HTTP Action URI bleibt gesperrt: das T7-Template
+setzt `features.action_uri_limit_ip` leer. Die SIP-NOTIFY-Funktion wird
+aktiviert; `features.show_action_uri_option = 0` deaktiviert die Rückfrage.
+
+**Grenze des Teststands:** 44 automatisierte Tests einschließlich API,
+Mandantentrennung, T7-XML, SIP-NOTIFY-Konfigurationsgenerierung und Callback-
+Validierung sind erfolgreich. Es gibt hier **keinen echten Asterisk-/T73W-/3CX-
+End-to-End-Test**. Das Verhalten bei einem gerade beendeten Gespräch über
+Account 2, die Reaktion der T73W-Firmware und die Zustellung der NOTIFY an
+ein bestimmtes Telefon müssen live geprüft werden. Keine Produktivfreigabe
+ohne diesen Nachweis. Die T4/T5-XML wird durch diesen Mechanismus nicht
+verändert. Die bestehende CFD-API/Notdienstgruppenfunktion ist unverändert.
+
+---
 
 ## Neu in v1.7: Exklusive Statusgruppen – sieben Notdienste mit einem CFD-Aufruf
 
@@ -122,24 +146,28 @@ Anschließend Telefon im Portal aufrufen, T7-XML herunterladen, in 3CX als
 Custom Template für das T73W-Modell hinterlegen und zunächst ein einzelnes
 T73W reprovisionieren. In der 3CX-Ansicht der erzeugten MAC-Config prüfen:
 `account.2.enable = 1`, `linekey.N.type = 16`, `linekey.N.line = 2`,
-`linekey.N.value = <interne BLF-Nummer>` und korrekte Modell-y-Datei.
+`linekey.N.value = <Callflow-Alias>` (falls eine eindeutige numerische
+Callflownummer konfiguriert wurde) und korrekte Modell-y-Datei.
 
 **Stand der Verifikation:** XML-Struktur, vollständige Modellnamen, vier
 Tastenblöcke, SIP-Account 2, mehrere Statusanzeigen, nicht zugeordnete 3CX-
 Tasten und Web-Downloads sind automatisiert geprüft. Eine echte 3CX-
 Provisionierung und der Callflow-Tastendruck am T73W wurden **nicht** getestet.
-Die im Portal gespeicherte `callflow`-Nummer wird derzeit **nicht** automatisch
-als eigenständige Tastendruck-Aktion in die XML ausgegeben (auch nicht bei T4/T5).
+**Historischer Hinweis (v1.6):** Zu dieser Zeit gab es noch keine serverseitige
+Wählbehandlung. In v1.7.3 wird sie für T7 über den BLF-Alias und SIP NOTIFY
+realisiert; T4/T5 behalten ihre bisherige XML-Logik.
 
 ---
 
 ## Update v1.5.1 (Ein-Tasten-Belegung)
 
-Die optionale zweite 3CX-Anruftaste wurde entfernt. Status, BLF-Taste und zugehoerige Callflownummer liegen in derselben Portal-Zuordnung. Der XML-Generator gibt weiterhin nur den BLF-Status der einzelnen Taste aus; die individuelle Anrufaktion ist noch nicht pro Taste implementiert. Bitte die beim Benutzer funktionierende Telefonvorlage als Grundlage fuer diesen Teil verwenden.
+Die optionale zweite 3CX-Anruftaste wurde entfernt. Status, BLF-Taste und
+Callflownummer liegen in derselben Portal-Zuordnung. Dieser Abschnitt beschreibt
+v1.5.1; der T7-Callback in v1.7.3 ist oben dokumentiert.
 
 # Yealink BLF Control Center – zentraler Multi-Tenant-Statusserver
 
-Version: **1.7 Test-/Pilotversion** · ein Asterisk mit PJSIP, Python-API und browserbasierter Kundenverwaltung · keine Verbindung *vom Server zur 3CX*.
+Version: **1.7.4 Test-/Pilotversion** · ein Asterisk mit PJSIP, Python-API und browserbasierter Kundenverwaltung · keine Verbindung *vom Server zur 3CX*.
 
 ## Funktionsprinzip
 
@@ -457,10 +485,12 @@ Im Kundenportal unter **Statusanzeigen und Tastenplan** lassen sich beliebig vie
 | Beschriftung | Gewünschter Text auf der Yealink-BLF-Taste. Das von v1.4 bekannte telefonindividuelle Label auf Taste 1 wird weiterhin berücksichtigt. |
 | BLF-Taste (1–27) | Position der Status-LED, z. B. 5. Konfiguration: `linekey.5.type = 16`, `linekey.5.line = 2`, `linekey.5.value = 9001`. |
 | 3CX-Callflownummer | Zielnummer für die Schaltaktion, z. B. `951`, `952` oder `*42`. Je Status separat gespeichert. |
-| Hinweis | Die Callflownummer wird gespeichert, aber noch nicht in eine eigene Wahlaktion je BLF-Taste umgesetzt. |
+| Hinweis | T7 (v1.7.3) verwendet die Nummer als BLF-Alias und startet danach einen Account-1-Anruf per SIP NOTIFY. Hardwaretest erforderlich; T4/T5-Vorlage bleibt unverändert. |
 | Interne BLF-Nummer | Automatisch erzeugt, nur Anzeige. 9001, 9002 ... jeweils pro Kunde (nicht global). |
 
-**Wichtig:** Die Status-BLF ist auf **Account 2** registriert und überwacht den Asterisk-Hint. Bei den bisher getesteten T46G/T46S/T54W kann die Enhanced-BLF-Aktion nicht unabhängig über Account 1 wählen. Darum **nicht behaupten, dass eine einzige Taste gleichzeitig Status von Asterisk und die Schaltaktion über 3CX ausführen kann**. v1.5 verwendet dafür bei Bedarf zwei verschiedene Tasten. Die Callflownummer allein bedeutet noch nicht, dass der BLF-Tastendruck den Callflow auslöst.
+**Stand v1.7.3:** T7-Callflows werden serverseitig über SIP NOTIFY
+an das Telefon delegiert. Das ersetzt keine echte Messung des an 3CX
+abgehenden SIP-INVITE. Für T4/T5 gelten die bisherigen Telefonvorlagen.
 
 Ein beispielhafter Tastenplan:
 

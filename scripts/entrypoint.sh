@@ -33,6 +33,7 @@ chown -R asterisk:asterisk /var/lib/asterisk /var/log/asterisk /var/spool/asteri
 gosu asterisk python3 /opt/blf/app.py --init
 ln -sfn /var/lib/asterisk/blf/pjsip.conf /etc/asterisk/pjsip.conf
 ln -sfn /var/lib/asterisk/blf/extensions.conf /etc/asterisk/extensions.conf
+ln -sfn /var/lib/asterisk/blf/pjsip_notify.conf /etc/asterisk/pjsip_notify.conf
 asterisk_pid=''; api_pid=''
 cleanup() {
   trap - TERM INT

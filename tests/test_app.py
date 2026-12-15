@@ -7,12 +7,16 @@ import re
 import tempfile
 import threading
 import unittest
+from unittest.mock import patch, MagicMock
 import xml.etree.ElementTree as ET
 
 SRC = Path(__file__).resolve().parents[1]
 SPEC = importlib.util.spec_from_file_location('blf', SRC/'app'/'app.py')
 blf = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(blf)
+NOTIFY_SPEC = importlib.util.spec_from_file_location('notify_dial', SRC/'app'/'notify_dial.py')
+notify_dial = importlib.util.module_from_spec(NOTIFY_SPEC)
+NOTIFY_SPEC.loader.exec_module(notify_dial)
 
 class BLFTests(unittest.TestCase):
     def setUp(self):
@@ -21,6 +25,7 @@ class BLFTests(unittest.TestCase):
         blf.DB_PATH = blf.STATE_DIR/'state.sqlite3'
         blf.PJSIP_PATH = blf.STATE_DIR/'pjsip.conf'
         blf.EXT_PATH = blf.STATE_DIR/'extensions.conf'
+        blf.NOTIFY_PATH = blf.STATE_DIR/'pjsip_notify.conf'
         blf.SOURCE_TEMPLATE=SRC/'templates'/'source-yealinkT4x.ph.xml'
         blf.SOURCE_TEMPLATE_T7=SRC/'templates'/'source-yealinkT7X.ph.xml'
         os.environ['ADMIN_PASSWORD'] = 'UnitTestAdminPasswordIsVeryLong123'
@@ -29,6 +34,8 @@ class BLFTests(unittest.TestCase):
         blf.LOGIN_FAILURES.clear()
         blf.API_ATTEMPTS.clear()
         blf.db_init()
+        with blf.conn() as db:
+            db.execute("UPDATE phones SET profile1_uri='123@pbx.example.org' WHERE tenant_id=1")
         blf.generate_configs()
         self.commands=[]
         self.old_ast=blf.ast
@@ -696,6 +703,136 @@ class BLFTests(unittest.TestCase):
         self.assertNotIn('linekey.1.value = 9001',xml)
         self.assertIn('account.2.enable = 1',xml)
 
+
+    def test_t7_profile1_field_requires_csrf_validates_and_persists(self):
+        self.login()
+        with blf.conn() as db:
+            phone = db.execute('SELECT id FROM phones WHERE tenant_id=1').fetchone()['id']
+        path = f'/admin/phones/{phone}/profile1'
+        self.assertIn('3CX-SIP-Identitaet',self.call('GET',f'/admin/phones/{phone}/settings')[1])
+        self.assertEqual(self.call('POST',path,'profile1_uri=abc%40pbx.example.com',
+                         {'Content-Type':'application/x-www-form-urlencoded'})[0],403)
+        for invalid in ['foo', '123@', '123@pbx.example.org\nContent=evil',
+                        '123@pbx.example.org&outgoing_uri=bad', '123@pbx.example.org:99999']:
+            self.assertEqual(self.form(path,{'profile1_uri':invalid})[0],400,invalid)
+        self.assertEqual(self.form(path,{'profile1_uri':'432@pbx.example.org:5060'})[0],303)
+        with blf.conn() as db:
+            self.assertEqual(db.execute('SELECT profile1_uri FROM phones WHERE id=?',(phone,)).fetchone()[0],
+                             '432@pbx.example.org:5060')
+        blf.db_init()
+        with blf.conn() as db:
+            self.assertEqual(db.execute('SELECT profile1_uri FROM phones WHERE id=?',(phone,)).fetchone()[0],
+                             '432@pbx.example.org:5060')
+
+    def test_t7_without_account1_uri_refuses_callflow_export(self):
+        self.login()
+        with blf.conn() as db:
+            pid=db.execute('SELECT id FROM phones WHERE tenant_id=1').fetchone()[0]
+            sid=db.execute('SELECT id FROM status_items WHERE tenant_id=1').fetchone()[0]
+        self.assertEqual(self.form('/admin/tenants/1/layout',{
+            'status_id':str(sid),'display_label':'Spontan','blf_key':'1','callflow':'951'})[0],303)
+        self.assertEqual(self.form(f'/admin/phones/{pid}/profile1',{'profile1_uri':''})[0],303)
+        code,msg,_=self.call('GET',f'/admin/phones/{pid}/template?family=t7x')
+        self.assertEqual(code,400)
+        self.assertIn('Profil 1',msg)
+        self.assertEqual(self.call('GET',f'/admin/phones/{pid}/template?family=t4x')[0],200)
+        notify=blf.NOTIFY_PATH.read_text()
+        self.assertNotIn('Content=key=number=951',notify)
+
+    def test_t7_notifies_are_per_phone_and_require_authenticated_endpoint(self):
+        self.login()
+        with blf.conn() as db:
+            sid=db.execute('SELECT id FROM status_items WHERE tenant_id=1').fetchone()[0]
+            p1=db.execute('SELECT * FROM phones WHERE tenant_id=1').fetchone()
+        self.assertEqual(self.form('/admin/tenants/1/layout',{
+            'status_id':str(sid),'display_label':'Spontan','blf_key':'1','callflow':'951'})[0],303)
+        code,_,head=self.form('/admin/tenants/1/phone',{'label':'T73W 2'})
+        self.assertEqual(code,303)
+        p2id=int(re.search(r'/admin/phones/(\d+)/settings',head['Location']).group(1))
+        self.assertEqual(self.form(f'/admin/phones/{p2id}/profile1',{'profile1_uri':'555@other-pbx.example.org'})[0],303)
+        with blf.conn() as db:
+            p2=db.execute('SELECT * FROM phones WHERE id=?',(p2id,)).fetchone()
+        cfg=blf.EXT_PATH.read_text()
+        notify=blf.NOTIFY_PATH.read_text()
+        self.assertIn(f'${{CHANNEL(endpoint)}}" = "{p1["sip_user"]}"',cfg)
+        self.assertIn(f'${{CHANNEL(endpoint)}}" = "{p2["sip_user"]}"',cfg)
+        self.assertIn(f'notify_dial.py schedule {p1["id"]} 951',cfg)
+        self.assertIn(f'notify_dial.py schedule {p2id} 951',cfg)
+        self.assertIn(f'[blf_cf_t1_951_p{p1["id"]}]',notify)
+        self.assertIn(f'[blf_cf_t1_951_p{p2id}]',notify)
+        self.assertIn('Content=key=number=951&outgoing_uri=123@pbx.example.org',notify)
+        self.assertIn('Content=key=number=951&outgoing_uri=555@other-pbx.example.org',notify)
+        self.assertNotIn('pjsip send notify',cfg)
+        self.assertNotIn(p1['sip_password'],notify)
+        self.assertNotIn(p2['sip_password'],notify)
+        self.assertNotIn('Dial(PJSIP/',cfg)
+
+    def test_t7_callback_rejects_unconfigured_disabled_and_cross_tenant(self):
+        self.login()
+        with blf.conn() as db:
+            phone=db.execute('SELECT id FROM phones WHERE tenant_id=1').fetchone()[0]
+            sid=db.execute('SELECT id FROM status_items WHERE tenant_id=1').fetchone()[0]
+        self.assertEqual(self.form('/admin/tenants/1/layout',{
+            'status_id':str(sid),'display_label':'Spontan','blf_key':'1','callflow':'951'})[0],303)
+        db_path=blf.DB_PATH
+        self.assertEqual(notify_dial.authorized_option(str(phone),'951',db_path),
+                         (f'blf_cf_t1_951_p{phone}',f'status01'))
+        self.assertIsNone(notify_dial.authorized_option(str(phone),'952',db_path))
+        self.assertIsNone(notify_dial.authorized_option(str(phone),';touch /tmp/bad',db_path))
+        self.assertIsNone(notify_dial.authorized_option('1;rm','951',db_path))
+        with blf.conn() as db:
+            db.execute('UPDATE phones SET active=0 WHERE id=?',(phone,))
+        self.assertIsNone(notify_dial.authorized_option(str(phone),'951',db_path))
+        with blf.conn() as db:
+            db.execute("UPDATE phones SET active=1,profile1_uri='' WHERE id=?",(phone,))
+        self.assertIsNone(notify_dial.authorized_option(str(phone),'951',db_path))
+
+    def test_t7_callback_uses_async_notify_and_no_direct_3cx_connection(self):
+        self.login()
+        with blf.conn() as db:
+            phone=db.execute('SELECT id FROM phones WHERE tenant_id=1').fetchone()[0]
+            sid=db.execute('SELECT id FROM status_items WHERE tenant_id=1').fetchone()[0]
+        self.assertEqual(self.form('/admin/tenants/1/layout',{
+            'status_id':str(sid),'display_label':'Spontan','blf_key':'1','callflow':'951'})[0],303)
+        old_db_path=notify_dial.DB_PATH
+        notify_dial.DB_PATH=blf.DB_PATH
+        try:
+            with patch.object(notify_dial.subprocess,'Popen') as spawned:
+                self.assertTrue(notify_dial.schedule(str(phone),'951'))
+                args=spawned.call_args.args[0]
+                self.assertEqual(args[-3:],['deliver',str(phone),'951'])
+                self.assertNotIn('pbx.example.org',' '.join(args))
+                self.assertTrue(spawned.call_args.kwargs['start_new_session'])
+            with patch.object(notify_dial.time,'sleep') as sleep, patch.object(notify_dial.subprocess,'run') as command:
+                command.return_value=MagicMock(returncode=0,stdout='Notify sent',stderr='')
+                self.assertTrue(notify_dial.deliver(str(phone),'951'))
+                sleep.assert_called_once()
+                invoked=command.call_args.args[0]
+                self.assertEqual(invoked,[notify_dial.ASTERISK_CLI,'-rx',
+                                        f'pjsip send notify blf_cf_t1_951_p{phone} endpoint status01'])
+        finally:
+            notify_dial.DB_PATH=old_db_path
+
+    def test_t7_per_key_seven_callflow_notify_actions(self):
+        self.login()
+        with blf.conn() as db:
+            sid=db.execute('SELECT id FROM status_items WHERE tenant_id=1').fetchone()[0]
+        self.assertEqual(self.form('/admin/tenants/1/layout',{
+            'status_id':str(sid),'display_label':'Person1','blf_key':'1','callflow':'951'})[0],303)
+        for number in range(2,8):
+            self.assertEqual(self.form('/admin/tenants/1/status',{
+                'slug':f'person{number}','display_label':f'Person {number}',
+                'blf_key':str(number),'callflow':str(950+number)})[0],303)
+        notify=blf.NOTIFY_PATH.read_text()
+        cfg=blf.EXT_PATH.read_text()
+        for number in range(1,8):
+            self.assertIn(f'Content=key=number={950+number}&outgoing_uri=123@pbx.example.org',notify)
+            self.assertIn(f'notify_dial.py schedule 1 {950+number}',cfg)
+        self.assertEqual(notify.count('Event=ACTION-URI'),7)
+        self.assertEqual(cfg.count('notify_dial.py schedule 1 '),7)
+        self.assertIn('exten => 9006,hint,Custom:blf_t1_person6',cfg)
+        self.assertIn('exten => 956,hint,Custom:blf_t1_person6',cfg)
+
     def test_t7x_alias_single_key_956_preserves_internal_9006(self):
         self.login()
         for idx in range(2,7):
@@ -715,10 +852,13 @@ class BLFTests(unittest.TestCase):
         self.assertNotIn('linekey.6.value = 9006',xml)
         self.assertIn('features.default_account = 1',xml)
         self.assertIn('features.linekey_call_with_default_account = 0',xml)
-        self.assertIn('blf.enhanced.idle.enable = 1',xml)
-        self.assertIn('blf.enhanced.idle.idle.action = newcall',xml)
-        self.assertIn('blf.enhanced.talking.enable = 1',xml)
-        self.assertIn('blf.enhanced.talking.idle.action = newcall',xml)
+        self.assertIn('blf.enhanced.idle.enable = 0',xml)
+        self.assertIn('blf.enhanced.idle.idle.action =',xml)
+        self.assertNotIn('blf.enhanced.idle.idle.action = newcall',xml)
+        self.assertIn('blf.enhanced.talking.enable = 0',xml)
+        self.assertNotIn('blf.enhanced.talking.idle.action = newcall',xml)
+        self.assertIn('features.action_uri.enable = 1',xml)
+        self.assertIn('features.action_uri_limit_ip = ',xml)
         self.assertNotIn('blf.enhanced.idle.idle.action = 951$Tinvite$',xml)
         self.assertIn('linekey.7.value = %%type%%',xml)
         self.assertIn('{IF blf7}',xml)
@@ -726,7 +866,9 @@ class BLFTests(unittest.TestCase):
         # Changes to status layout force regeneration of the per-tenant hints.
         self.assertIn('exten => 956,hint,Custom:blf_t1_person6',generated)
         self.assertIn('exten => 9006,hint,Custom:blf_t1_person6',generated)
-        self.assertIn('exten => 956,1,Hangup()',generated)
+        self.assertIn('exten => 956,1,NoOp(Yealink T7 callback via 3CX account 1)',generated)
+        self.assertIn('notify_dial.py schedule',generated)
+        self.assertIn('Content=key=number=956&outgoing_uri=123@pbx.example.org',blf.NOTIFY_PATH.read_text())
         self.assertNotIn('Dial(',generated)
         # T7 has one export; T4/T5 still uses its original BLF IDs.
         plain=blf.build_template(p,tenant,'sip.example.org',5062,family='t7x')
@@ -743,6 +885,7 @@ class BLFTests(unittest.TestCase):
             sid=db.execute('SELECT id FROM status_items WHERE tenant_id=1').fetchone()['id']
         self.assertEqual(self.form('/admin/tenants/1/layout',{
             'status_id':str(sid),'display_label':'Spontan', 'blf_key':'1','callflow':'951'})[0],303)
+        self.assertEqual(self.form(f'/admin/phones/{pid}/profile1',{'profile1_uri':'103@pbx.example.org'})[0],303)
         code, page, _=self.call('GET',f'/admin/phones/{pid}/settings')
         self.assertEqual(code,200)
         self.assertIn('T7 XML herunterladen',page)
